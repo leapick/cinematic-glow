@@ -1,0 +1,111 @@
+uniform float4x4 ViewProj;
+uniform texture2d image;
+uniform texture2d glow_tex;
+uniform texture2d halo_tex;
+uniform texture2d lut_tex;
+
+uniform float2 dir;
+uniform float  thr;
+uniform float  knee;
+
+uniform float  glow_gain;
+uniform float3 glow_tint;
+uniform float  halo_gain;
+uniform float3 halo_tint;
+uniform float  lut_size;
+uniform float  lut_amount;
+uniform float  glow_sat;
+uniform float  glow_add;
+uniform float  halo_add;
+uniform float  mix_amt;
+
+sampler_state lin {
+	Filter   = Linear;
+	AddressU = Clamp;
+	AddressV = Clamp;
+};
+
+struct VertData {
+	float4 pos : POSITION;
+	float2 uv  : TEXCOORD0;
+};
+
+VertData VSDefault(VertData v)
+{
+	VertData o;
+	o.pos = mul(float4(v.pos.xyz, 1.0), ViewProj);
+	o.uv  = v.uv;
+	return o;
+}
+
+// Выделение ярких областей с мягким коленом
+float4 PSBright(VertData v) : TARGET
+{
+	float3 c = image.Sample(lin, v.uv).rgb;
+	float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
+	float k = max(knee, 0.0001);
+	float soft = clamp(luma - thr + k, 0.0, 2.0 * k);
+	soft = soft * soft / (4.0 * k);
+	float contrib = max(soft, luma - thr) / max(luma, 0.0001);
+	return float4(c * contrib, 1.0);
+}
+
+// Гауссово размытие, 9 тапов через линейную выборку
+float4 PSBlur(VertData v) : TARGET
+{
+	float3 c = image.Sample(lin, v.uv).rgb * 0.2270270270;
+	c += (image.Sample(lin, v.uv + dir * 1.3846153846).rgb +
+	      image.Sample(lin, v.uv - dir * 1.3846153846).rgb) * 0.3162162162;
+	c += (image.Sample(lin, v.uv + dir * 3.2307692308).rgb +
+	      image.Sample(lin, v.uv - dir * 3.2307692308).rgb) * 0.0702702703;
+	return float4(c, 1.0);
+}
+
+// LUT: развёртка N*N x N, x = b*N + r, y = g
+float3 lut_fetch(float3 c)
+{
+	float n = lut_size;
+	c = saturate(c);
+	float b  = c.b * (n - 1.0);
+	float b0 = floor(b);
+	float b1 = min(b0 + 1.0, n - 1.0);
+	float f  = b - b0;
+	float2 xy = float2(c.r * (n - 1.0) + 0.5, c.g * (n - 1.0) + 0.5);
+	float2 uv0 = float2((xy.x + b0 * n) / (n * n), xy.y / n);
+	float2 uv1 = float2((xy.x + b1 * n) / (n * n), xy.y / n);
+	return lerp(lut_tex.Sample(lin, uv0).rgb, lut_tex.Sample(lin, uv1).rgb, f);
+}
+
+float4 PSComposite(VertData v) : TARGET
+{
+	float4 src = image.Sample(lin, v.uv);
+	float3 col = src.rgb;
+
+	float3 g = glow_tex.Sample(lin, v.uv).rgb;
+	float gl = dot(g, float3(0.2126, 0.7152, 0.0722));
+	g = lerp(float3(gl, gl, gl), g, glow_sat) * glow_gain * glow_tint;
+	float3 h = halo_tex.Sample(lin, v.uv).rgb * halo_gain * halo_tint;
+
+	// screen <-> add
+	float3 base = col;
+	float3 cs = 1.0 - (1.0 - col) * (1.0 - saturate(g));
+	col = lerp(cs, col + g, glow_add);
+	float3 hs = 1.0 - (1.0 - col) * (1.0 - saturate(h));
+	col = lerp(hs, col + h, halo_add);
+	col = lerp(base, col, mix_amt);
+
+	if (lut_amount > 0.0)
+		col = lerp(col, lut_fetch(col), lut_amount);
+
+	return float4(col, src.a);
+}
+
+technique Bright {
+	pass { vertex_shader = VSDefault(v); pixel_shader = PSBright(v); }
+}
+technique Blur {
+	pass { vertex_shader = VSDefault(v); pixel_shader = PSBlur(v); }
+}
+technique Composite {
+	pass { vertex_shader = VSDefault(v); pixel_shader = PSComposite(v); }
+}
